@@ -326,10 +326,10 @@ fn picture(gpu: &Gpu, (width, height): (u32, u32), scale: f32) -> wgpu::TextureV
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+    pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
     const SIZE: u32 = 4;
     const WAVE: [f32; WAVE_LEN] = [0.5; WAVE_LEN];
     const SPECTRUM: [f32; SPECTRUM_LEN] = [0.25; SPECTRUM_LEN];
@@ -347,7 +347,7 @@ mod tests {
     ";
 
     /// No GPU at all (a bare build machine) skips the test with a note.
-    fn gpu() -> Option<Gpu> {
+    pub(crate) fn gpu() -> Option<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         match Gpu::new(&instance, None) {
             Ok(gpu) => Some(gpu),
@@ -366,7 +366,7 @@ mod tests {
         format!("{PRELUDE}\n{fragment}")
     }
 
-    fn output(gpu: &Gpu) -> wgpu::Texture {
+    pub(crate) fn output(gpu: &Gpu) -> wgpu::Texture {
         gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
@@ -379,7 +379,8 @@ mod tests {
         })
     }
 
-    fn first_pixel(gpu: &Gpu, texture: &wgpu::Texture) -> [u8; 4] {
+    /// Every pixel of a `SIZE` by `SIZE` picture, row by row.
+    pub(crate) fn pixels(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 256 * u64::from(SIZE),
@@ -397,7 +398,12 @@ mod tests {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let bytes = buffer.slice(..).get_mapped_range().unwrap();
-        [bytes[0], bytes[1], bytes[2], bytes[3]]
+        let row = |y: usize| (0..SIZE as usize).map(move |x| y * 256 + x * 4);
+        (0..SIZE as usize).flat_map(row).map(|at| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]).collect()
+    }
+
+    fn first_pixel(gpu: &Gpu, texture: &wgpu::Texture) -> [u8; 4] {
+        pixels(gpu, texture)[0]
     }
 
     fn draw(gpu: &Gpu, scene: Scene, frames: usize, data: &[u8]) -> [u8; 4] {
