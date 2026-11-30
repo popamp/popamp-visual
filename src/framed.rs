@@ -12,21 +12,24 @@ pub struct Framed {
     size: (u32, u32),
     /// `0x00RRGGBB`, row by row.
     pixels: Vec<u32>,
-    /// x, y, width, height, inside `size`.
-    content: (u32, u32, u32, u32),
+    /// x, y, width, height, inside `size`; none while the window shows no
+    /// scene (shaded).
+    content: Option<(u32, u32, u32, u32)>,
 }
 
 impl Framed {
-    /// A frame of `size` pixels with the scene at `content`. Refused when
-    /// the pixels do not fill the size, or the scene would not be inside.
-    pub fn new(size: (u32, u32), pixels: Vec<u32>, content: (u32, u32, u32, u32)) -> Result<Framed, String> {
+    /// A frame of `size` pixels with the scene at `content`, or with no
+    /// scene. Refused when the pixels do not fill the size, or the scene
+    /// would not be inside.
+    pub fn new(size: (u32, u32), pixels: Vec<u32>, content: Option<(u32, u32, u32, u32)>) -> Result<Framed, String> {
         let (w, h) = size;
-        let (x, y, cw, ch) = content;
         if w == 0 || h == 0 || pixels.len() != w as usize * h as usize {
             return Err(format!("a frame of {w}x{h} has {} pixels", pixels.len()));
         }
-        if cw == 0 || ch == 0 || x.saturating_add(cw) > w || y.saturating_add(ch) > h {
-            return Err(format!("the scene at {content:?} is outside the {w}x{h} frame"));
+        if let Some((x, y, cw, ch)) = content {
+            if cw == 0 || ch == 0 || x.saturating_add(cw) > w || y.saturating_add(ch) > h {
+                return Err(format!("the scene at {content:?} is outside the {w}x{h} frame"));
+            }
         }
         Ok(Framed { size, pixels, content })
     }
@@ -34,12 +37,12 @@ impl Framed {
     /// The scene's rectangle on a window `window` big: the frame's own when
     /// the sizes agree, else stretched with the frame until the player
     /// draws one for the new size.
-    pub fn content_on(&self, window: (u32, u32)) -> (u32, u32, u32, u32) {
-        let (x, y, w, h) = self.content;
+    pub fn content_on(&self, window: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let (x, y, w, h) = self.content?;
         let along = |n: u32, to: u32, from: u32| (u64::from(n) * u64::from(to) / u64::from(from)) as u32;
         let (x, w) = span(along(x, window.0, self.size.0), along(w, window.0, self.size.0), window.0);
         let (y, h) = span(along(y, window.1, self.size.1), along(h, window.1, self.size.1), window.1);
-        (x, y, w, h)
+        Some((x, y, w, h))
     }
 }
 
@@ -136,7 +139,7 @@ impl Compositor {
     /// scene's picture in its content.
     pub(crate) fn draw(&mut self, gpu: &Gpu, output: &wgpu::TextureView, framed: &Arc<Framed>, window: (u32, u32)) {
         self.upload(gpu, framed);
-        let (Some((_, frame)), Some(scene)) = (&self.frame, &self.scene) else { return };
+        let Some((_, frame)) = &self.frame else { return };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let attachment = wgpu::RenderPassColorAttachment {
@@ -150,11 +153,12 @@ impl Compositor {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, frame, &[]);
             pass.draw(0..3, 0..1);
-            let (x, y, w, h) = framed.content_on(window);
-            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, w, h);
-            pass.set_bind_group(0, &scene.group, &[]);
-            pass.draw(0..3, 0..1);
+            if let (Some((x, y, w, h)), Some(scene)) = (framed.content_on(window), &self.scene) {
+                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_bind_group(0, &scene.group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         gpu.queue.submit([encoder.finish()]);
     }
@@ -209,25 +213,26 @@ mod tests {
 
     #[test]
     fn a_frame_must_be_filled_and_hold_its_scene() {
-        assert!(Framed::new((4, 4), vec![0; 15], (0, 0, 1, 1)).unwrap_err().contains("15 pixels"));
-        assert!(Framed::new((4, 4), vec![0; 16], (2, 2, 3, 1)).unwrap_err().contains("outside"));
-        assert!(Framed::new((4, 4), vec![0; 16], (0, 0, 0, 1)).is_err());
-        assert!(Framed::new((4, 4), vec![0; 16], (2, 2, 2, 2)).is_ok());
+        assert!(Framed::new((4, 4), vec![0; 15], Some((0, 0, 1, 1))).unwrap_err().contains("15 pixels"));
+        assert!(Framed::new((4, 4), vec![0; 16], Some((2, 2, 3, 1))).unwrap_err().contains("outside"));
+        assert!(Framed::new((4, 4), vec![0; 16], Some((0, 0, 0, 1))).is_err());
+        assert!(Framed::new((4, 4), vec![0; 16], Some((2, 2, 2, 2))).is_ok());
+        assert!(Framed::new((4, 4), vec![0; 16], None).is_ok(), "a shaded window shows no scene");
     }
 
     #[test]
     fn the_scene_stretches_with_a_frame_of_another_size() {
-        let f = Framed::new((10, 10), vec![0; 100], (2, 3, 6, 5)).unwrap();
-        assert_eq!(f.content_on((10, 10)), (2, 3, 6, 5));
-        assert_eq!(f.content_on((20, 30)), (4, 9, 12, 15));
-        assert_eq!(f.content_on((1, 1)), (0, 0, 1, 1));
+        let f = Framed::new((10, 10), vec![0; 100], Some((2, 3, 6, 5))).unwrap();
+        assert_eq!(f.content_on((10, 10)), Some((2, 3, 6, 5)));
+        assert_eq!(f.content_on((20, 30)), Some((4, 9, 12, 15)));
+        assert_eq!(f.content_on((1, 1)), Some((0, 0, 1, 1)));
     }
 
     #[test]
     fn the_frame_surrounds_the_scene_on_the_window() {
         let Some(gpu) = crate::renderer::tests::gpu() else { return };
         const RED: u32 = 0x00ff_0000;
-        let framed = Arc::new(Framed::new((4, 4), vec![RED; 16], (2, 2, 2, 2)).unwrap());
+        let framed = Arc::new(Framed::new((4, 4), vec![RED; 16], Some((2, 2, 2, 2))).unwrap());
         let format = crate::renderer::tests::FORMAT;
         let mut c = Compositor::new(&gpu, format);
         let scene = c.scene_view(&gpu, (2, 2));

@@ -73,10 +73,11 @@ where
             surface.configure(&gpu.device, &config);
         }
         let framed = control.frame.lock().clone();
-        let scene_size = framed.as_ref().map_or(size, |f| {
-            let (_, _, w, h) = f.content_on(size);
-            (w, h)
-        });
+        // A frame without a scene (shaded) still keeps the plug-in's time going.
+        let scene_size = match &framed {
+            None => size,
+            Some(f) => f.content_on(size).map_or((1, 1), |(_, _, w, h)| (w, h)),
+        };
         renderer.resize(&gpu, scene_size);
         state.advance(feed.as_mut(), scene_size)?;
         let frame = match surface.get_current_texture() {
