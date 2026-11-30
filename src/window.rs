@@ -1,6 +1,7 @@
 //! The drawing loop of a visualizer window. It runs on a thread of its
 //! own, so that a heavy shader or a stuck GPU cannot hold up the player.
 
+use crate::framed::{Compositor, Framed};
 use crate::renderer::{Frame, Gpu, Renderer, SPECTRUM_LEN, WAVE_LEN};
 use crate::scene::Scene;
 use parking_lot::Mutex;
@@ -28,12 +29,16 @@ pub trait Feed: Send {
 /// How the window's thread and the player's talk.
 pub struct Control {
     pub stop: AtomicBool,
+    /// The window's size in screen pixels.
     pub size: Mutex<(u32, u32)>,
+    /// The skin's frame around the scene; none, and the scene fills the
+    /// window (full screen).
+    pub frame: Mutex<Option<Arc<Framed>>>,
 }
 
 impl Control {
     pub fn new(size: (u32, u32)) -> Arc<Control> {
-        Arc::new(Control { stop: AtomicBool::new(false), size: Mutex::new(size) })
+        Arc::new(Control { stop: AtomicBool::new(false), size: Mutex::new(size), frame: Mutex::new(None) })
     }
 
     fn stopped(&self) -> bool {
@@ -54,6 +59,7 @@ where
     let data_bytes = scene.data_bytes as usize;
     let mut config = surface_config(&gpu, &surface, *control.size.lock())?;
     let mut renderer = Renderer::new(&gpu, scene, config.format, (config.width, config.height))?;
+    let mut compositor = Compositor::new(&gpu, config.format);
     surface.configure(&gpu.device, &config);
     let mut state = State::new(data_bytes);
     while !control.stopped() {
@@ -65,9 +71,15 @@ where
         if size != (config.width, config.height) {
             (config.width, config.height) = size;
             surface.configure(&gpu.device, &config);
-            renderer.resize(&gpu, size);
         }
-        state.advance(feed.as_mut(), size)?;
+        let framed = control.frame.lock().clone();
+        // A frame without a scene (shaded) still keeps the plug-in's time going.
+        let scene_size = match &framed {
+            None => size,
+            Some(f) => f.content_on(size).map_or((1, 1), |(_, _, w, h)| (w, h)),
+        };
+        renderer.resize(&gpu, scene_size);
+        state.advance(feed.as_mut(), scene_size)?;
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -81,7 +93,13 @@ where
             wgpu::CurrentSurfaceTexture::Validation => return Err("the window cannot be drawn on".into()),
         };
         let view = frame.texture.create_view(&Default::default());
-        renderer.draw(&gpu, &view, &state.frame())?;
+        match &framed {
+            None => renderer.draw(&gpu, &view, &state.frame())?,
+            Some(f) => {
+                renderer.draw(&gpu, &compositor.scene_view(&gpu, scene_size), &state.frame())?;
+                compositor.draw(&gpu, &view, f, size);
+            }
+        }
         gpu.queue.present(frame);
         state.finished()?;
     }
