@@ -34,11 +34,20 @@ pub struct Control {
     /// The skin's frame around the scene; none, and the scene fills the
     /// window (full screen).
     pub frame: Mutex<Option<Arc<Framed>>>,
+    /// A feed to draw from instead of the one running, picked up before
+    /// the next frame: the plug-in loaded again, with new settings.
+    next: Mutex<Option<Box<dyn Feed>>>,
 }
 
 impl Control {
     pub fn new(size: (u32, u32)) -> Arc<Control> {
-        Arc::new(Control { stop: AtomicBool::new(false), size: Mutex::new(size), frame: Mutex::new(None) })
+        Arc::new(Control { stop: AtomicBool::new(false), size: Mutex::new(size), frame: Mutex::new(None), next: Mutex::new(None) })
+    }
+
+    /// Draws from `feed` from the next frame on, its scene asked for anew,
+    /// in the same window. A second replacement before then wins.
+    pub fn replace(&self, feed: Box<dyn Feed>) {
+        *self.next.lock() = Some(feed);
     }
 
     fn stopped(&self) -> bool {
@@ -55,14 +64,15 @@ where
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone())));
     let surface = instance.create_surface(window).map_err(|e| format!("no surface to draw on: {e}"))?;
     let gpu = Gpu::new(&instance, Some(&surface))?;
-    let scene = Scene::parse(&feed.scene()?)?;
-    let data_bytes = scene.data_bytes as usize;
     let mut config = surface_config(&gpu, &surface, *control.size.lock())?;
-    let mut renderer = Renderer::new(&gpu, scene, config.format, (config.width, config.height))?;
+    let (mut renderer, mut state) = begin(feed.as_mut(), &gpu, &config)?;
     let mut compositor = Compositor::new(&gpu, config.format);
     surface.configure(&gpu.device, &config);
-    let mut state = State::new(data_bytes);
     while !control.stopped() {
+        if let Some(next) = control.next.lock().take() {
+            feed = next;
+            (renderer, state) = begin(feed.as_mut(), &gpu, &config)?;
+        }
         let size = *control.size.lock();
         if size.0 == 0 || size.1 == 0 {
             std::thread::sleep(IDLE);
@@ -104,6 +114,13 @@ where
         state.finished()?;
     }
     Ok(())
+}
+
+/// The feed's scene, ready to draw, and the first frame's inputs.
+fn begin(feed: &mut dyn Feed, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(Renderer, State), String> {
+    let scene = Scene::parse(&feed.scene()?)?;
+    let state = State::new(scene.data_bytes as usize);
+    Ok((Renderer::new(gpu, scene, config.format, (config.width, config.height))?, state))
 }
 
 fn surface_config(gpu: &Gpu, surface: &wgpu::Surface<'_>, (width, height): (u32, u32)) -> Result<wgpu::SurfaceConfiguration, String> {
